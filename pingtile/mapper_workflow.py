@@ -13,6 +13,7 @@ from glob import glob
 from os import cpu_count
 
 import pandas as pd
+import geopandas as gpd
 import requests
 
 from pingtile.mosaic2tile import doMosaic2tile
@@ -207,13 +208,11 @@ def run_mapper_workflow(
     Shared end-to-end mapper execution workflow.
 
     mapRast : bool
-        Mosaic all per-transect predicted maps into a single merged
-        GeoTIFF under {outDir}/mosaic/.
+        Export raster predictions under {outDir}/mosaic/.
     keepIndividualMaps : bool
-        Keep the per-transect predicted maps under {outDir}/preds_mapped/
-        instead of deleting them as intermediate data. Independent of
-        deleteIntData/mapRast, so individual transect maps and/or the
-        merged mosaic can both be kept.
+        Average and export each source transect separately, and keep its
+        mapped windows under {outDir}/preds_mapped/. When False, predictions
+        from all transects are averaged together and exported as one map.
     '''
 
     outDir = os.path.join(outDirTop, projName)
@@ -248,9 +247,8 @@ def run_mapper_workflow(
     start_time = time.time()
 
     imagesAll = []
-    source_footprints = {}
     for mosaic in mosaics:
-        r, mosaic_footprint = doMosaic2tile(
+        r = doMosaic2tile(
             inFile=mosaic,
             outDir=outSonDir,
             windowSize=windowSize_m,
@@ -263,11 +261,8 @@ def run_mapper_workflow(
             grayscale=grayscale,
         )
         # Tag tiles with their source mosaic name so downstream per-window
-        # outputs can be traced back to the originating transect, and record
-        # its real sonar-data footprint so predictions can be masked to it.
-        source_name = os.path.splitext(os.path.basename(mosaic))[0]
-        r['source_mosaic'] = source_name
-        source_footprints[source_name] = mosaic_footprint
+        # outputs can be traced back to the originating transect.
+        r['source_mosaic'] = os.path.splitext(os.path.basename(mosaic))[0]
         if list_mosaics:
             tile_cnt = len(r) if r is not None else 0
             print(f"Tiles accepted from {os.path.basename(mosaic)}: {tile_cnt}")
@@ -333,16 +328,34 @@ def run_mapper_workflow(
     out_avg_npz = os.path.join(outDir, 'preds_avg_npz')
     os.makedirs(out_avg_npz, exist_ok=True)
 
-    gdf = avg_npz_files(
-        df=imagesDF,
-        in_dir=out_npz,
-        out_dir=out_avg_npz,
-        outName=projName,
-        windowSize_m=windowSize_m,
-        stride=windowSize_m[0],
-        epsg=epsg,
-        threadCnt=threadCnt,
-    )
+    if keepIndividualMaps:
+        # Keep each transect's prediction averaging isolated.
+        avg_results = []
+        for source_name, source_df in imagesDF.groupby('source_mosaic'):
+            avg_results.append(avg_npz_files(
+                df=source_df.reset_index(drop=True),
+                in_dir=out_npz,
+                out_dir=out_avg_npz,
+                outName=projName,
+                windowSize_m=windowSize_m,
+                stride=windowSize_m[0],
+                epsg=epsg,
+                threadCnt=threadCnt,
+            ))
+        gdf = pd.concat(avg_results, axis=0, ignore_index=True)
+    else:
+        # Combine all contributing transects before averaging their predictions.
+        gdf = avg_npz_files(
+            df=imagesDF.reset_index(drop=True),
+            in_dir=out_npz,
+            out_dir=out_avg_npz,
+            outName=projName,
+            windowSize_m=windowSize_m,
+            stride=windowSize_m[0],
+            epsg=epsg,
+            threadCnt=threadCnt,
+        )
+    gdf = gpd.GeoDataFrame(gdf, geometry='geometry', crs=f"EPSG:{epsg}")
 
     outDF = os.path.join(outDir, f'{projName}_{windowSize_m[0]}_{windowSize_m[1]}_avgnpz.csv')
     if not deleteIntData:
@@ -378,7 +391,6 @@ def run_mapper_workflow(
         epsg=epsg,
         threadCnt=threadCnt,
         valid_threshold=valid_threshold,
-        footprints=source_footprints,
     )
 
     if deleteIntData:

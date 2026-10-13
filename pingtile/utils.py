@@ -17,6 +17,7 @@ import rasterio as rio
 from rasterio.mask import mask
 from rasterio.warp import calculate_default_transform, reproject, Resampling
 from rasterio.transform import from_origin
+from rasterio.enums import ColorInterp
 import rasterio.features as rio_features
 from affine import Affine as rio_Affine
 import geopandas as gpd
@@ -495,9 +496,17 @@ def reproject_raster_keep_bands(
         })
 
     with rio.open(src_path) as src:
+        # Reprojecting an alpha/mask band with bilinear resampling smears its
+        # hard 0/255 edge into soft intermediate values, letting the mosaic's
+        # true data boundary bleed outward once thresholded. Resample it with
+        # nearest-neighbor to keep the edge crisp, and preserve band roles
+        # (colorinterp) so downstream code can find the alpha band reliably.
+        has_alpha = src.count >= 2 and src.colorinterp[-1] == ColorInterp.alpha
+
         with rio.open(out_path, "w", **profile) as dst:
             for b in range(1, src.count + 1):
                 dest_band = np.zeros((height, width), dtype=profile["dtype"])
+                is_alpha_band = has_alpha and b == src.count
                 reproject(
                     source=rio.band(src, b),
                     destination=dest_band,
@@ -505,13 +514,15 @@ def reproject_raster_keep_bands(
                     src_crs=src_crs,
                     dst_transform=transform,
                     dst_crs=dst_crs_obj,
-                    resampling=resampling,
+                    resampling=Resampling.nearest if is_alpha_band else resampling,
                     dst_nodata=src.nodata
                 )
                 dst.write(dest_band, b)
 
             if src.nodata is not None:
                 dst.nodata = src.nodata
+
+            dst.colorinterp = src.colorinterp
 
     return out_path, True
 
@@ -664,14 +675,22 @@ def getMaskFootprint(sonPath: str,
 
     # Read resized raster
     with rio.open(f_out) as src:
-        data = src.read(1)
-
-        # Create mask of valid (non-nodata) pixels
-        if src.nodata is not None:
-            valid_mask = data != src.nodata
+        # Prefer the alpha band's own pixel values when present; GDAL/rasterio
+        # can silently let a dataset's nodata attribute shadow the alpha band
+        # (NodataShadowWarning), so checking band 1 alone (or nodata) can
+        # mismark real data as invalid or leave true edge padding unmasked.
+        has_alpha = src.count >= 2 and src.colorinterp[-1] == ColorInterp.alpha
+        if has_alpha:
+            data = src.read(src.count)
+            valid_mask = data != 0
         else:
-            # If no nodata value, assume 0 or NaN are invalid
-            valid_mask = (data != 0) & ~np.isnan(data)
+            data = src.read(1)
+            # Create mask of valid (non-nodata) pixels
+            if src.nodata is not None:
+                valid_mask = data != src.nodata
+            else:
+                # If no nodata value, assume 0 or NaN are invalid
+                valid_mask = (data != 0) & ~np.isnan(data)
 
         # Set valid pixels to 1, others to 0
         valid_mask = valid_mask.astype('uint8')
@@ -1172,8 +1191,26 @@ def doMovWin(i: int,
         win_coords = win_coords[:-1]
         
         try:
-            clipped_mosaic_all, clipped_transform = mask(sonRast, [window_geom], crop=True, filled=False)
+            with warnings.catch_warnings():
+                warnings.simplefilter('ignore', rio.errors.NodataShadowWarning)
+                clipped_mosaic_all, clipped_transform = mask(sonRast, [window_geom], crop=True, filled=False)
 
+            # mask(crop=True) trims windows that overhang the raster's right/bottom
+            # edge, but the tile is later georeferenced to the full window bounds,
+            # which would stretch it past the mosaic. Pad back to the full window.
+            full_w = int(round((window_bounds[2] - window_bounds[0]) / sonRast.res[0]))
+            full_h = int(round((window_bounds[3] - window_bounds[1]) / sonRast.res[1]))
+            if clipped_mosaic_all.shape[1:] != (full_h, full_w):
+                col_off = max(0, int(round((clipped_transform.c - window_bounds[0]) / sonRast.res[0])))
+                row_off = max(0, int(round((window_bounds[3] - clipped_transform.f) / sonRast.res[1])))
+                n_bands, c_h, c_w = clipped_mosaic_all.shape
+                c_h = min(c_h, full_h - row_off)
+                c_w = min(c_w, full_w - col_off)
+                padded_data = np.zeros((n_bands, full_h, full_w), dtype=clipped_mosaic_all.dtype)
+                padded_mask = np.ones((n_bands, full_h, full_w), dtype=bool)
+                padded_data[:, row_off:row_off + c_h, col_off:col_off + c_w] = np.ma.getdata(clipped_mosaic_all)[:, :c_h, :c_w]
+                padded_mask[:, row_off:row_off + c_h, col_off:col_off + c_w] = np.ma.getmaskarray(clipped_mosaic_all)[:, :c_h, :c_w]
+                clipped_mosaic_all = np.ma.array(padded_data, mask=padded_mask)
             # Match the training-tile grayscale conversion when requested.
             if grayscale and sonRast.count > 1:
                 band_count = min(sonRast.count, 3)
@@ -1192,10 +1229,23 @@ def doMovWin(i: int,
                 # Work from the first band for tiling while preserving valid-data semantics.
                 clipped_mosaic = clipped_mosaic_all[0, :, :]
             clipped_data = clipped_mosaic.data
-            valid_mask = ~np.ma.getmaskarray(clipped_mosaic)
 
-            if sonRast.nodata is not None:
-                valid_mask &= (clipped_data != sonRast.nodata)
+            # Some orthomosaics carry both a nodata attribute and an alpha
+            # band; when both are present GDAL/rasterio silently prefers the
+            # nodata attribute (NodataShadowWarning), which can mismark real
+            # data as invalid (e.g. legitimately dark pixels equal to nodata)
+            # or leave true edge padding unmasked. Read the alpha band's own
+            # pixel values directly to sidestep that ambiguity whenever it's
+            # present.
+            has_alpha = sonRast.count >= 2 and sonRast.colorinterp[-1] == ColorInterp.alpha
+            if has_alpha:
+                alpha_data = np.ma.getdata(clipped_mosaic_all[-1])
+                valid_mask = alpha_data != 0
+            else:
+                valid_mask = ~np.ma.getmaskarray(clipped_mosaic)
+
+                if sonRast.nodata is not None:
+                    valid_mask &= (clipped_data != sonRast.nodata)
 
             # np.isnan is only meaningful for floating-point dtypes
             if np.issubdtype(clipped_data.dtype, np.floating):
@@ -1575,7 +1625,7 @@ def avg_npz_files(df: pd.DataFrame,
 
 
 #========================================================
-def label_array_to_raster(df, out_dir: str, outName: str, minPatchSize: float, windowSize_m: tuple, epsg: int, valid_threshold: float = 0.5, footprints: dict = None):
+def label_array_to_raster(df, out_dir: str, outName: str, minPatchSize: float, windowSize_m: tuple, epsg: int, valid_threshold: float = 0.5):
     """
     Create a georeferenced single-band GeoTIFF from an npz softmax array.
 
@@ -1585,10 +1635,6 @@ def label_array_to_raster(df, out_dir: str, outName: str, minPatchSize: float, w
     - outName: optional prefix for output filename
     - windowSize_m: tuple (size, size) used for naming (only first element used)
     - epsg: integer EPSG code for CRS
-    - footprints: optional dict mapping source_mosaic name -> real sonar-data
-      footprint geometry (in EPSG:epsg). Pixels outside the union of the
-      footprints for the transects that contributed to this window are
-      zeroed, so predictions don't bleed beyond actual sonar coverage.
 
     Returns
     - out_path (str) on success, None on failure
@@ -1616,21 +1662,6 @@ def label_array_to_raster(df, out_dir: str, outName: str, minPatchSize: float, w
 
     height, width = label.shape
     transform = rio.transform.from_bounds(minx, miny, maxx, maxy, width, height)
-
-    # Mask out pixels beyond the real sonar footprint(s) of the transect(s)
-    # that contributed to this window, so edge windows don't leak predictions
-    # into areas the source mosaic(s) never actually surveyed.
-    if footprints:
-        source_mosaics = df.get('source_mosaics') if hasattr(df, 'get') else None
-        source_names = [s for s in str(source_mosaics or '').split(';') if s]
-        contributing_footprints = [footprints[s] for s in source_names if footprints.get(s) is not None]
-        if contributing_footprints:
-            from shapely.ops import unary_union
-            footprint_union = unary_union(contributing_footprints)
-            inside_mask = rio_features.geometry_mask(
-                [footprint_union], out_shape=label.shape, transform=transform, invert=True
-            )
-            label[~inside_mask] = 0
 
     # Get pixel size
     pix_m = (maxx - minx) / width
@@ -1941,8 +1972,7 @@ def map_npzs(df: pd.DataFrame,
              windowSize_m: tuple, 
              epsg: int,
              threadCnt: int=4,
-             valid_threshold: float=0.5,
-             footprints: dict=None):
+             valid_threshold: float=0.5):
 
     '''
     '''
@@ -2012,7 +2042,7 @@ def map_npzs(df: pd.DataFrame,
     #     label_array_to_raster(row, out_dir, outName, windowSize_m, epsg)
 
     total_maps = len(df)
-    map_tifs = Parallel(n_jobs=threadCnt)(delayed(label_array_to_raster)(df.iloc[i], out_dir, outName, minPatchSize, windowSize_m, epsg, valid_threshold, footprints) for i in tqdm(range(total_maps)))
+    map_tifs = Parallel(n_jobs=threadCnt)(delayed(label_array_to_raster)(df.iloc[i], out_dir, outName, minPatchSize, windowSize_m, epsg, valid_threshold) for i in tqdm(range(total_maps)))
 
     df['map_tif'] = map_tifs
 
