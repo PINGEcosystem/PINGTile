@@ -366,48 +366,45 @@ def _compute_out_shape(dst_bounds, cell_size, max_pixels):
 def reproject_raster_gray(src_path: str, 
                      dst_path: str, 
                      dst_crs: str):
+    """Copy matching-CRS rasters or reproject grayscale rasters to ``*_rproj.tif``."""
 
-    file_name = os.path.basename(src_path)
-    file_type = file_name.split('.')[-1]
-    out_file = file_name.replace('.'+file_type, '_reproj.tif')
-    dst_path = os.path.join(dst_path, out_file)
+    base = os.path.splitext(os.path.basename(src_path))[0]
+    out_path = os.path.join(dst_path, f"{base}_rproj.tif")
+    os.makedirs(dst_path, exist_ok=True)
 
-    if os.path.exists(dst_path):
-        try:
-            os.remove(dst_path)
-        except:
-            pass
+    if os.path.exists(out_path) and os.path.abspath(out_path) != os.path.abspath(src_path):
+        os.remove(out_path)
     
     cell_size = 0.05
 
-    dst_tmp = dst_path.replace('.tif', '_tmp.tif')
+    dst_tmp = out_path.replace('.tif', '_tmp.tif')
 
     with rio.open(src_path) as src:
+        dst_crs_obj = rio.crs.CRS.from_user_input(dst_crs)
+        if src.crs == dst_crs_obj:
+            print(
+                f"Raster CRS matches {dst_crs_obj}; copying {os.path.basename(src_path)} "
+                f"to {os.path.basename(out_path)}."
+            )
+            if os.path.abspath(out_path) != os.path.abspath(src_path):
+                shutil.copy2(src_path, out_path)
+            return out_path, False
+
+        print(
+            f"Raster CRS {src.crs} differs from {dst_crs_obj}; reprojecting "
+            f"{os.path.basename(src_path)} to {os.path.basename(out_path)}."
+        )
         transform, width, height = calculate_default_transform(
-            src.crs, dst_crs, src.width, src.height, *src.bounds)
+            src.crs, dst_crs_obj, src.width, src.height, *src.bounds)
         kwargs = src.meta.copy()
         kwargs.update({
-            'crs': dst_crs,
+            'crs': dst_crs_obj,
             'transform': transform,
             'width': width,
             'height': height,
             'count': 1,  # Ensure single band
             'dtype': 'uint8'  # Greyscale
         })
-
-        # Check if source CRS matches destination CRS
-        # Handle both EPSG codes and complex CRS definitions
-        try:
-            src_crs_str = str(src.crs)
-            if src_crs_str.startswith('EPSG:'):
-                src_crs_code = int(src_crs_str.split(':')[-1])
-                if src_crs_code == dst_crs:
-                    return src_path, False
-            # For non-EPSG CRS, compare the CRS objects directly
-            elif src.crs == rio.crs.CRS.from_epsg(dst_crs):
-                return src_path, False
-        except:
-            pass  # If comparison fails, proceed with reprojection
 
         with rio.open(dst_tmp, 'w', **kwargs) as dst:
             reproject(
@@ -416,18 +413,18 @@ def reproject_raster_gray(src_path: str,
                 src_transform=src.transform,
                 src_crs=src.crs,
                 dst_transform=transform,
-                dst_crs=dst_crs,
+                dst_crs=dst_crs_obj,
                 resampling=Resampling.nearest if src_path.endswith('.png') else Resampling.bilinear,
                 dst_nodata=src.nodata
             )
 
-    t = gdal.Warp(dst_path, dst_tmp, xRes = cell_size, yRes = cell_size, targetAlignedPixels=True)
+    t = gdal.Warp(out_path, dst_tmp, xRes = cell_size, yRes = cell_size, targetAlignedPixels=True)
 
     t = None
 
     os.remove(dst_tmp)
 
-    return dst_path, True
+    return out_path, True
 
 
 
@@ -441,7 +438,8 @@ def reproject_raster_keep_bands(
         overwrite: bool = True,
         resampling: Resampling = Resampling.bilinear):
     """
-    Reproject preserving all bands and original dtype.
+    Copy matching-CRS rasters or reproject while preserving all bands and dtype.
+    Output is written as ``*_rproj.tif``.
     If cell_size provided, resample to that pixel size (dst CRS units).
     """
     if isinstance(dst_crs, int):
@@ -450,8 +448,8 @@ def reproject_raster_keep_bands(
         dst_crs_str = dst_crs
 
     base = os.path.splitext(os.path.basename(src_path))[0]
-    out_path = os.path.join(dst_dir, f"{base}_reproj.tif")
-    if os.path.exists(out_path):
+    out_path = os.path.join(dst_dir, f"{base}_rproj.tif")
+    if os.path.exists(out_path) and os.path.abspath(out_path) != os.path.abspath(src_path):
         os.remove(out_path)
     os.makedirs(dst_dir, exist_ok=True)
 
@@ -461,10 +459,20 @@ def reproject_raster_keep_bands(
         same_crs = (src_crs == dst_crs_obj)
 
         if same_crs and cell_size is None:
-            # Just copy
-            shutil.copy2(src_path, out_path)
+            print(
+                f"Raster CRS matches {dst_crs_obj}; copying {os.path.basename(src_path)} "
+                f"to {os.path.basename(out_path)}."
+            )
+            if os.path.abspath(out_path) != os.path.abspath(src_path):
+                shutil.copy2(src_path, out_path)
             return out_path, False
 
+        method = "reprojecting" if not same_crs else "resampling"
+        print(
+            f"Raster CRS {src_crs} {'differs from' if not same_crs else 'matches'} "
+            f"{dst_crs_obj}; {method} {os.path.basename(src_path)} to "
+            f"{os.path.basename(out_path)}."
+        )
         dst_bounds = rio.warp.transform_bounds(src_crs, dst_crs_obj, *src.bounds)
 
         if cell_size is None:
@@ -755,7 +763,8 @@ def doMovWin_imgshp(i: int,
     mask_like_values, valid_class_values, value_to_class_name, value_to_name = _get_class_metadata(classCrossWalk)
     
     mosaicName = os.path.basename(mosaic)
-    mosaicName = mosaicName.split('_reproj.tif')[0]
+    if mosaicName.endswith(('_reproj.tif', '_rproj.tif')):
+        mosaicName = mosaicName.rsplit('_', 1)[0]
 
     # Open the raster
     sonRast = _get_cached_raster(mosaic)
@@ -2755,4 +2764,3 @@ def addZero(chunk: int):
 
 #     except:
 #         pass
-
