@@ -1354,19 +1354,18 @@ def maps2Shp(map_files: list,
     drv = ogr.GetDriverByName("ESRI Shapefile")
     dst_ds = drv.CreateDataSource(dst_layername+'.shp')
     dst_layer = dst_ds.CreateLayer(dst_layername, srs = srs, geom_type=ogr.wkbMultiPolygon)
-    newField = ogr.FieldDefn('Substrate', ogr.OFTReal)
+    newField = ogr.FieldDefn('Class_ID', ogr.OFTInteger)
     dst_layer.CreateField(newField)
     gdal.Polygonize(srcband, None, dst_layer, 0, [], callback=None)
 
-    # Set substrate name
-    newField = ogr.FieldDefn('Name', ogr.OFTString)
+    newField = ogr.FieldDefn('Class', ogr.OFTString)
     newField.SetWidth(20)
     dst_layer.CreateField(newField)
 
     for feature in dst_layer:
-        subID = str(int(feature.GetField('Substrate')))
-        subName = MY_CLASS_NAMES[subID]
-        feature.SetField('Name', subName)
+        class_id = str(int(feature.GetField('Class_ID')))
+        class_name = MY_CLASS_NAMES[class_id]
+        feature.SetField('Class', class_name)
         dst_layer.SetFeature(feature)
 
     # Calculate Area
@@ -1387,7 +1386,7 @@ def maps2Shp(map_files: list,
     # Delete NoData Polygon
     # https://gis.stackexchange.com/questions/254444/deleting-selected-features-from-vector-ogr-in-gdal-python
     layer = dst_ds.GetLayer()
-    layer.SetAttributeFilter("Substrate = 0")
+    layer.SetAttributeFilter("Class_ID = 0")
 
     for feat in layer:
         layer.DeleteFeature(feat.GetFID())
@@ -1620,4 +1619,3 @@ def mask_to_coco_json(mask_path, image_info, categories_info, annotation_id_coun
 
 #     except:
 #         pass
-

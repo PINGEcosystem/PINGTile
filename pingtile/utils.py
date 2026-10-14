@@ -363,9 +363,32 @@ def _compute_out_shape(dst_bounds, cell_size, max_pixels):
 
 
 
+_GDAL_CACHE_MB = 2048
+
+
+def _gdal_threads(num_threads) -> int:
+    """
+    Resolve a ``threadCnt``-style value to a positive thread count, using the
+    same rules as ``mapper_workflow.resolve_thread_count``: 0 = all CPUs,
+    negative = all CPUs minus |n|, (0, 1) = proportion of CPUs, otherwise
+    the integer value, capped at the CPU count.
+    """
+    n_cpu = os.cpu_count() or 1
+    if num_threads is None or num_threads == 0:
+        n = n_cpu
+    elif num_threads < 0:
+        n = n_cpu + int(num_threads)
+    elif num_threads < 1:
+        n = int(n_cpu * num_threads)
+    else:
+        n = int(num_threads)
+    return max(1, min(n, n_cpu))
+
+
 def reproject_raster_gray(src_path: str, 
                      dst_path: str, 
-                     dst_crs: str):
+                     dst_crs: str,
+                     num_threads: int = 1):
     """Copy matching-CRS rasters or reproject grayscale rasters to ``*_rproj.tif``."""
 
     base = os.path.splitext(os.path.basename(src_path))[0]
@@ -376,8 +399,6 @@ def reproject_raster_gray(src_path: str,
         os.remove(out_path)
     
     cell_size = 0.05
-
-    dst_tmp = out_path.replace('.tif', '_tmp.tif')
 
     with rio.open(src_path) as src:
         dst_crs_obj = rio.crs.CRS.from_user_input(dst_crs)
@@ -394,35 +415,32 @@ def reproject_raster_gray(src_path: str,
             f"Raster CRS {src.crs} differs from {dst_crs_obj}; reprojecting "
             f"{os.path.basename(src_path)} to {os.path.basename(out_path)}."
         )
-        transform, width, height = calculate_default_transform(
-            src.crs, dst_crs_obj, src.width, src.height, *src.bounds)
-        kwargs = src.meta.copy()
-        kwargs.update({
-            'crs': dst_crs_obj,
-            'transform': transform,
-            'width': width,
-            'height': height,
-            'count': 1,  # Ensure single band
-            'dtype': 'uint8'  # Greyscale
-        })
+        nodata = src.nodata
 
-        with rio.open(dst_tmp, 'w', **kwargs) as dst:
-            reproject(
-                source = rio.band(src, 1),
-                destination=rio.band(dst, 1),
-                src_transform=src.transform,
-                src_crs=src.crs,
-                dst_transform=transform,
-                dst_crs=dst_crs_obj,
-                resampling=Resampling.nearest if src_path.endswith('.png') else Resampling.bilinear,
-                dst_nodata=src.nodata
-            )
-
-    t = gdal.Warp(out_path, dst_tmp, xRes = cell_size, yRes = cell_size, targetAlignedPixels=True)
-
-    t = None
-
-    os.remove(dst_tmp)
+    n_threads = _gdal_threads(num_threads)
+    resample_alg = 'near' if src_path.endswith('.png') else 'bilinear'
+    warp_opts = gdal.WarpOptions(
+        format='GTiff',
+        srcBands=[1],
+        dstSRS=dst_crs_obj.to_wkt(),
+        xRes=cell_size,
+        yRes=cell_size,
+        targetAlignedPixels=True,
+        resampleAlg=resample_alg,
+        outputType=gdal.GDT_Byte,
+        dstNodata=nodata,
+        warpOptions=[f'NUM_THREADS={n_threads}'],
+        warpMemoryLimit=512,
+        creationOptions=[
+            'TILED=YES', 'COMPRESS=LZW', 'PREDICTOR=2',
+            f'NUM_THREADS={n_threads}',
+        ],
+    )
+    with rio.Env(GDAL_CACHEMAX=_GDAL_CACHE_MB, GDAL_NUM_THREADS=n_threads):
+        ds = gdal.Warp(out_path, src_path, options=warp_opts)
+    if ds is None:
+        raise RuntimeError(f"gdal.Warp failed for {src_path}")
+    ds = None
 
     return out_path, True
 
@@ -436,7 +454,8 @@ def reproject_raster_keep_bands(
         cell_size: float | None = None,
         max_pixels: int = 250_000_000,
         overwrite: bool = True,
-        resampling: Resampling = Resampling.bilinear):
+        resampling: Resampling = Resampling.bilinear,
+        num_threads: int = 1,):
     """
     Copy matching-CRS rasters or reproject while preserving all bands and dtype.
     Output is written as ``*_rproj.tif``.
@@ -498,6 +517,7 @@ def reproject_raster_keep_bands(
             "width": width,
             "height": height,
             "compress": "LZW",
+            "predictor": 2 if np.dtype(profile["dtype"]).kind in "ui" else 3,
             "tiled": True,
             "blockxsize": 256,
             "blockysize": 256
@@ -511,21 +531,24 @@ def reproject_raster_keep_bands(
         # (colorinterp) so downstream code can find the alpha band reliably.
         has_alpha = src.count >= 2 and src.colorinterp[-1] == ColorInterp.alpha
 
-        with rio.open(out_path, "w", **profile) as dst:
+        n_threads = _gdal_threads(num_threads)
+        with rio.Env(GDAL_CACHEMAX=_GDAL_CACHE_MB,
+                     GDAL_NUM_THREADS=n_threads), \
+                rio.open(out_path, "w", **profile) as dst:
             for b in range(1, src.count + 1):
-                dest_band = np.zeros((height, width), dtype=profile["dtype"])
                 is_alpha_band = has_alpha and b == src.count
                 reproject(
                     source=rio.band(src, b),
-                    destination=dest_band,
+                    destination=rio.band(dst, b),
                     src_transform=src.transform,
                     src_crs=src_crs,
                     dst_transform=transform,
                     dst_crs=dst_crs_obj,
                     resampling=Resampling.nearest if is_alpha_band else resampling,
-                    dst_nodata=src.nodata
+                    dst_nodata=src.nodata,
+                    num_threads=n_threads,
+                    warp_mem_limit=512,
                 )
-                dst.write(dest_band, b)
 
             if src.nodata is not None:
                 dst.nodata = src.nodata
@@ -1730,7 +1753,7 @@ def label_array_to_raster(df, out_dir: str, outName: str, minPatchSize: float, w
 #=======================================================================
 def filterLabel(l, min_size, pix_m, df=None):
     '''
-    For a classified substrate label, small holes/objects are removed,
+    For a classified label, small holes/objects are removed,
     and pixels classified as NoData are removed and adjecent class is
     filled in it's place.
 
@@ -1771,7 +1794,7 @@ def filterLabel(l, min_size, pix_m, df=None):
         noSmall = _remove_small_objects_compat(lbl, min_size)
 
     # Punch holes in original label
-    holes = ~(noSmall==0)
+    holes = (noSmall != 0)
 
     l = l*holes
 
@@ -2149,19 +2172,18 @@ def maps2Shp(map_files: list,
     drv = ogr.GetDriverByName("ESRI Shapefile")
     dst_ds = drv.CreateDataSource(dst_layername+'.shp')
     dst_layer = dst_ds.CreateLayer(dst_layername, srs = srs, geom_type=ogr.wkbMultiPolygon)
-    newField = ogr.FieldDefn('Substrate', ogr.OFTReal)
+    newField = ogr.FieldDefn('Class_ID', ogr.OFTInteger)
     dst_layer.CreateField(newField)
     gdal.Polygonize(srcband, None, dst_layer, 0, [], callback=None)
 
-    # Set substrate name
-    newField = ogr.FieldDefn('Name', ogr.OFTString)
+    newField = ogr.FieldDefn('Class', ogr.OFTString)
     newField.SetWidth(20)
     dst_layer.CreateField(newField)
 
     for feature in dst_layer:
-        subID = str(int(feature.GetField('Substrate')))
-        subName = class_name_map.get(subID, subID)
-        feature.SetField('Name', subName)
+        class_id = str(int(feature.GetField('Class_ID')))
+        class_name = class_name_map.get(class_id, class_id)
+        feature.SetField('Class', class_name)
         dst_layer.SetFeature(feature)
 
     # Calculate Area
@@ -2182,7 +2204,7 @@ def maps2Shp(map_files: list,
     # Delete NoData Polygon
     # https://gis.stackexchange.com/questions/254444/deleting-selected-features-from-vector-ogr-in-gdal-python
     layer = dst_ds.GetLayer()
-    layer.SetAttributeFilter("Substrate = 0")
+    layer.SetAttributeFilter("Class_ID = 0")
 
     for feat in layer:
         layer.DeleteFeature(feat.GetFID())
@@ -2323,18 +2345,18 @@ def maps2Shp_rf(map_files: list,
     dst_ds = drv.CreateDataSource(dst_layername + '.shp')
     dst_layer = dst_ds.CreateLayer(dst_layername, srs=srs, geom_type=ogr.wkbMultiPolygon)
 
-    newField = ogr.FieldDefn('Substrate', ogr.OFTReal)
+    newField = ogr.FieldDefn('Class_ID', ogr.OFTInteger)
     dst_layer.CreateField(newField)
     gdal.Polygonize(srcband, None, dst_layer, 0, [], callback=None)
 
-    newField = ogr.FieldDefn('Name', ogr.OFTString)
+    newField = ogr.FieldDefn('Class', ogr.OFTString)
     newField.SetWidth(50)
     dst_layer.CreateField(newField)
 
     for feature in dst_layer:
-        subID = str(int(feature.GetField('Substrate')))
-        subName = class_name_map.get(subID, subID)
-        feature.SetField('Name', subName)
+        class_id = str(int(feature.GetField('Class_ID')))
+        class_name = class_name_map.get(class_id, class_id)
+        feature.SetField('Class', class_name)
         dst_layer.SetFeature(feature)
 
     newField = ogr.FieldDefn('Area_m', ogr.OFTReal)
@@ -2350,7 +2372,7 @@ def maps2Shp_rf(map_files: list,
 
     # Delete NoData (class 0) polygons
     layer = dst_ds.GetLayer()
-    layer.SetAttributeFilter('Substrate = 0')
+    layer.SetAttributeFilter('Class_ID = 0')
     for feat in layer:
         layer.DeleteFeature(feat.GetFID())
 

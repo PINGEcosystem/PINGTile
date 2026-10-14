@@ -289,7 +289,7 @@ def run_mapper_workflow(
     if not deleteIntData:
         imagesDF = pd.read_csv(outDF)
 
-    print('\n\nPredicting substrate from sonar tiles...\n\n')
+    print('\n\nPredicting classes from sonar tiles...\n\n')
     start_time = time.time()
 
     out_npz = os.path.join(outDir, 'preds_npz')
@@ -322,7 +322,7 @@ def run_mapper_workflow(
     if not deleteIntData:
         imagesDF = pd.read_csv(outDF)
 
-    print('\n\nAveraging overlapping substrate predictions...\n\n')
+    print('\n\nAveraging overlapping class predictions...\n\n')
     start_time = time.time()
 
     out_avg_npz = os.path.join(outDir, 'preds_avg_npz')
@@ -373,7 +373,7 @@ def run_mapper_workflow(
     if not deleteIntData:
         gdf = pd.read_csv(outDF)
 
-    print('\n\nMapping predicted substrate...\n\n')
+    print('\n\nMapping predicted classes...\n\n')
     start_time = time.time()
 
     out_maps = os.path.join(outDir, 'preds_mapped')
