@@ -7,6 +7,7 @@ Copyright (c) 2025 Cameron S. Bodine
 # Imports
 
 import sys, os
+import shutil
 from joblib import Parallel, delayed
 from tqdm import tqdm
 import pandas as pd
