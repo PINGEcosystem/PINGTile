@@ -2,22 +2,18 @@
 Shared mapper orchestration workflow for PING-based mappers.
 '''
 
+from __future__ import annotations
+
 #########
 # Imports
 import json
 import os
 import shutil
 import time
-import zipfile
 from glob import glob
 from os import cpu_count
 
-import pandas as pd
-import geopandas as gpd
-import requests
-
-from pingtile.mosaic2tile import doMosaic2tile
-from pingtile.utils import avg_npz_files, map_npzs, maps2Shp, mosaic_maps
+from pingtile.model_preparation import download_model_if_needed, prepare_mapper_model
 
 
 #=======================================================================
@@ -48,51 +44,6 @@ def resolve_thread_count(threadCnt: float) -> int:
         )
 
     return threadCnt
-
-
-#=======================================================================
-def download_model_if_needed(modelDir: str, releases_repo: str):
-    '''
-    Download and extract model artifacts if local model directory is missing/empty.
-    '''
-    if os.path.exists(modelDir) and len(os.listdir(modelDir)) > 0:
-        return
-
-    os.makedirs(modelDir, exist_ok=True)
-
-    seg_model = os.path.basename(modelDir)
-    url = f'https://github.com/PINGEcosystem/{releases_repo}/releases/download/models/{seg_model}.zip'
-    print(f'\n\nDownloading segmentation models (v1.0): {url}')
-
-    filename = modelDir + '.zip'
-    try:
-        with requests.get(url, stream=True, timeout=60) as r:
-            r.raise_for_status()
-            with open(filename, 'wb') as f:
-                for chunk in r.iter_content(chunk_size=8192):
-                    if chunk:
-                        f.write(chunk)
-
-        if not zipfile.is_zipfile(filename):
-            with open(filename, 'rb') as fh:
-                head = fh.read(512).decode('utf-8', errors='replace')
-            os.remove(filename)
-            raise RuntimeError(f"Downloaded file is not a zip file. Server response starts with: {head!r}")
-
-        with zipfile.ZipFile(filename, 'r') as z_fp:
-            z_fp.extractall(modelDir)
-
-        os.remove(filename)
-        print('Model download and extraction success!')
-
-    except requests.RequestException as e:
-        if os.path.exists(filename):
-            os.remove(filename)
-        raise RuntimeError(f"Failed to download model from {url}: {e}") from e
-    except zipfile.BadZipFile as e:
-        if os.path.exists(filename):
-            os.remove(filename)
-        raise RuntimeError('Downloaded model archive is corrupted or not a zip file.') from e
 
 
 #=======================================================================
@@ -215,14 +166,18 @@ def run_mapper_workflow(
         from all transects are averaged together and exported as one map.
     '''
 
+    prepare_mapper_model(modelDir, releases_repo)
+    import pandas as pd
+    import geopandas as gpd
+    from pingtile.mosaic2tile import doMosaic2tile
+    from pingtile.utils import avg_npz_files, map_npzs, maps2Shp, mosaic_maps
+
     outDir = os.path.join(outDirTop, projName)
 
     if os.path.exists(outDir) and not debug:
         shutil.rmtree(outDir)
 
     os.makedirs(outDir, exist_ok=True)
-
-    download_model_if_needed(modelDir=modelDir, releases_repo=releases_repo)
 
     threadCnt = resolve_thread_count(threadCnt)
 

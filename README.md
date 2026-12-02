@@ -364,6 +364,11 @@ outDirTop/
 - GDAL/raster I/O issues:
     - Run from the `pingtile` conda environment.
     - Confirm `rasterio` and GDAL are installed from compatible channels.
+- Windows mapper torch DLL errors:
+    - Mapper workflows prepare the selected model before loading geospatial
+      libraries, and preload torch only for PyTorch models.
+    - If another library has already loaded conflicting DLLs, restart Python
+      and run the mapper before importing geospatial libraries.
 
 ## Upload Dataset to Roboflow
 
