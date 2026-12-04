@@ -1610,8 +1610,8 @@ def avg_npz_files(df: pd.DataFrame,
     # save footprint to shapefile
     footprint.to_file(os.path.join(out_dir, 'Footprint.shp'), driver='ESRI Shapefile')
 
-    print(footprint)
-    print(movWin)
+    # print(footprint)
+    # print(movWin)
 
     # Spatially join to find movWin that overlap with the dissolved footprint
     joined = gpd.sjoin(movWin, footprint[['geometry']], how='inner', predicate='intersects')
@@ -1628,7 +1628,7 @@ def avg_npz_files(df: pd.DataFrame,
     # movWin = movWin[movWin['overlap_percent'] >= overlap_threshold].reset_index(drop=True)
     # print(f"Windows with >= {overlap_threshold}% overlap: {len(movWin)}")
     
-    print(movWin)
+    # print(movWin)
     
     # Save moving window to shapefile
     out_file = os.path.join(out_dir, 'Map_Tiles.shp')
@@ -1643,10 +1643,11 @@ def avg_npz_files(df: pd.DataFrame,
     arr_shape = sample_npz['softmax'].shape
 
     # Use joblib to parallelize the averaging process
-    results = Parallel(n_jobs=threadCnt, verbose=10)(
+    completed = Parallel(n_jobs=threadCnt, return_as='generator')(
         delayed(avg_npz_files_batch)(df, win, arr_shape, in_dir, out_dir, outName, windowSize_m, epsg)
-        for idx, win in tqdm(movWin.iterrows(), total=len(movWin), desc="Processing windows")
+        for idx, win in movWin.iterrows()
     )
+    results = list(tqdm(completed, total=len(movWin), desc="Processing windows"))
 
     results = [res for res in results if res is not None]
     results = pd.concat(results, ignore_index=True)
